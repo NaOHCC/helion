@@ -13,6 +13,7 @@ import torch
 
 from ...language import _tracing_ops
 from ...language import memory_ops
+from ..device_ir import ForLoopGraphInfo
 from ..fx_side_effects import is_impure_node
 
 if TYPE_CHECKING:
@@ -22,7 +23,6 @@ if TYPE_CHECKING:
     from ..compile_environment import BlockSizeInfo
     from ..compile_environment import CompileEnvironment
     from ..device_ir import DeviceIR
-    from ..device_ir import ForLoopGraphInfo
     from ._fx_slicing import SlicePlan
     from ._fx_slicing import StorePlan
 
@@ -96,8 +96,6 @@ class ForLoopCarrySlotInterface:
 def iter_for_loops(
     device_ir: DeviceIR, graph: torch.fx.Graph
 ) -> Iterator[tuple[torch.fx.Node, ForLoopGraphInfo]]:
-    from ..device_ir import ForLoopGraphInfo
-
     for node in graph.nodes:
         if node.op == "call_function" and _tracing_ops.is_for_loop_target(node.target):
             body = device_ir.graphs[cast("int", node.args[0])]
@@ -373,9 +371,14 @@ def split_for_loop_carry_slot(
     for source, store in interface.post_loop_stores:
         sources = new_phis if source in dead_phi_set else new_getitems
         with parent_graph.inserting_before(store.node):
-            for piece_idx, start in enumerate(range(0, full_d, subtile_d)):
-                stop = start + subtile_d
-                store.emit(env, start, stop, rdim, {source: sources[piece_idx]}, {})
+            store.emit_pieces(
+                env,
+                rdim,
+                (
+                    (i * subtile_d, (i + 1) * subtile_d, {source: piece})
+                    for i, piece in enumerate(sources)
+                ),
+            )
         parent_graph.erase_node(store.node)
 
     parent_graph.eliminate_dead_code(is_impure_node=is_impure_node)

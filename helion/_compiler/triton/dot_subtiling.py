@@ -426,9 +426,8 @@ def _direct_pieces(
         state = {pair.producer.dot: piece}
         intermediate = consumer.state.emit(env, start, stop, rdim, state, cache)
         if pair.store is not None:
-            pair.store.emit(
-                env, start, stop, rdim, state, cache, tensor_override=tensor_override
-            )
+            value = pair.store.value.emit(env, start, stop, rdim, state, cache)
+            pair.store.emit(start, stop, rdim, value, tensor_override=tensor_override)
         yield consumer.other_input.emit(env, start, stop, rdim, {}, cache), intermediate
 
 
@@ -593,8 +592,7 @@ def _apply_loop_carry_rewrite(
 
         if pair.store is not None:
             with body_graph.inserting_before(pair.store.node):
-                for start, stop, state in pieces():
-                    pair.store.emit(env, start, stop, rdim, state, {})
+                pair.store.emit_pieces(env, rdim, pieces())
 
         def consumer_pieces() -> Iterator[tuple[torch.fx.Node, torch.fx.Node]]:
             for start, stop, state in pieces():

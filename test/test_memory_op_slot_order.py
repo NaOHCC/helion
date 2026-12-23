@@ -22,6 +22,7 @@ import torch
 import helion
 from helion._compiler.autotuner_heuristics.triton import TritonReductionHeuristic
 from helion._compiler.device_function import MEMORY_OP_SLOT_OVERRIDE_META
+from helion._compiler.device_function import MemoryOpSlotOverride
 from helion._compiler.device_ir import MEMORY_OP_FACT_META
 from helion._compiler.device_ir import DeviceIR
 from helion._compiler.device_ir import GraphInfo
@@ -124,6 +125,9 @@ def test_backend_rewrite_preserves_logical_memory_slots() -> None:
         with x.graph.inserting_after(x):
             clone = x.graph.node_copy(x)
         x.graph.lint()
+        (override,) = x.meta[MEMORY_OP_SLOT_OVERRIDE_META]
+        clone.meta[MEMORY_OP_SLOT_OVERRIDE_META] = override
+        assert MemoryOpSlotOverride.for_visit(clone, {}) is override
         assert not annotate_memory_op_slots(ir)
         with patch.dict(clone.meta):
             del clone.meta[MEMORY_OP_SLOT_OVERRIDE_META]

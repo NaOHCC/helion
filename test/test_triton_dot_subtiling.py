@@ -37,6 +37,8 @@ if TYPE_CHECKING:
     from helion.runtime.config import EvictionPolicyLiteral
     from helion.runtime.config import IndexingLiteral
 
+pytestmark = pytest.mark.cpu_only
+
 _EXAMPLES_DIR = Path(__file__).resolve().parent.parent / "examples"
 
 
@@ -246,6 +248,22 @@ def _loop_direct_feedback(k: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
             s = s * 0.5 + hl.dot(k[ib, ti, :].T, p, out_dtype=torch.float32)
         out[ib, :, :] = s
     return out
+
+
+@helion.kernel(static_shapes=True)
+def _loop_overlapping_stores(
+    k: torch.Tensor, w: torch.Tensor, during: torch.Tensor, after: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    b, t, d = k.shape
+    for tile_b in hl.tile(b, block_size=1):
+        ib = tile_b.id
+        s = hl.full([d, 64], 1.0, dtype=torch.float32)
+        for ti in hl.tile(t, block_size=64):
+            during[ib, 64:192, :] = s + during[ib, :128, :]
+            p = hl.dot(w[ib, ti, :], s.to(w.dtype), out_dtype=w.dtype)
+            s = s * 0.5 + hl.dot(k[ib, ti, :].T, p, out_dtype=torch.float32)
+        after[ib, 64:192, :] = s + after[ib, :128, :]
+    return during, after
 
 
 @helion.kernel(static_shapes=True)
@@ -730,7 +748,6 @@ def _direct_o1_with_stack_store(
     return y
 
 
-@pytest.mark.cpu_only
 @onlyBackends(["triton"])
 @skipIfTileIR("TileIR does not implement dot subtiling")
 @skipIfRefEager("inspects Triton DeviceIR and dot pair facts")
@@ -1020,6 +1037,7 @@ class TestTritonDotSubtilingCPU(TestCase):
                 other_spec.normalize({"dot_subtile_size": 32})
 
 
+@pytest.mark.cuda
 @onlyBackends(["triton"])
 @skipIfTileIR("TileIR does not implement dot subtiling")
 @skipIfRefEager("inspects Triton DeviceIR and dot pair facts")
@@ -1362,6 +1380,23 @@ class TestTritonDotSubtiling(TestCase):
         # Each iteration adds the old state to half of itself.
         torch.testing.assert_close(out, torch.full_like(out, 2.25))
 
+    def test_loop_overlapping_stores(self):
+        k = torch.full((1, 64, 128), 1 / 64, device=DEVICE, dtype=torch.float16)
+        w = torch.full_like(k, 1 / 128)
+        buf = torch.zeros((1, 192, 64), device=DEVICE)
+        args = (k, w, buf, torch.zeros_like(buf))
+        bound = _loop_overlapping_stores.bind(args)
+        self.assertTrue(triton_env_state(bound.env).dot_pair_facts)
+        cfg = _subtile_cfg(
+            block_sizes=[], indexing="pointer", num_warps=4, dot_subtile_size=64
+        )
+        during, after = bound.compile_config(cfg)(*args)
+        # The second piece reads rows 64:128 before the first overwrites them.
+        for result, expected in ((during, 1.0), (after, 1.5)):
+            torch.testing.assert_close(
+                result[:, 64:], torch.full_like(result[:, 64:], expected)
+            )
+
     def test_consumer_rounds_before_accumulation(self):
         a = torch.ones((1, 64, 128), device=DEVICE, dtype=torch.float16)
         b = torch.full_like(a, 1 / 64)
@@ -1518,7 +1553,9 @@ class TestTritonDotSubtiling(TestCase):
             ]
             evict_list: list[EvictionPolicyLiteral] = ["" for _ in range(n_evict)]
             for subtile, expected_dots in ((None, 2), (64, 8), (32, 16)):
+                # Keep the unsplit state within the shared memory of SM89.
                 per_op_cfg = _subtile_cfg(
+                    block_sizes=[64],
                     dot_subtile_size=subtile,
                     indexing=idx_list,
                     loop_orders=[[2, 1, 0]],

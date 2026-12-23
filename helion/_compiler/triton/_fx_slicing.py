@@ -27,9 +27,10 @@ from ..device_ir import MEMORY_OP_FACT_META
 from ..epilogue_subtiling import _PYTHON_POINTWISE_TARGETS
 from ..fx_side_effects import is_impure_node
 from ..indexing_strategy import SLICE_RDIM_BLOCK_IDS_META
-from ..indexing_strategy import is_block_size_index
+from ..indexing_strategy import value_dim_positions
 from ..loop_dependency_checker import _is_fresh_allocation
 from ..utils import compute_slice_size
+from ..utils import indexed_dims
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -349,63 +350,30 @@ def map_logical_axis_to_subscript_slice(
     """Map output dim ``logical_axis`` to ``(index_pos, start_base)`` if it is a
     contiguous unit-step static slice of length ``full_d``.
     """
-    in_dim = 0
-    out_dim = 0
-    for pos, idx in enumerate(index):
-        if idx is None:
-            if out_dim == logical_axis:
-                return None
-            out_dim += 1
-        elif isinstance(idx, int):
-            in_dim += 1
-        elif isinstance(idx, slice):
-            if in_dim >= tensor.ndim:
-                return None
-            dim_size = tensor.size(in_dim)
-            in_dim += 1
-            if out_dim == logical_axis:
-                if idx.step not in (None, 1):
-                    return None
-                start_base = 0 if idx.start is None else idx.start
-                if not isinstance(start_base, int) or start_base < 0:
-                    return None
-                if idx.stop is None:
-                    stop_bound = concrete_int(env, dim_size)
-                elif isinstance(idx.stop, int):
-                    stop_bound = idx.stop
-                else:
-                    return None
-                if (
-                    stop_bound is None
-                    or stop_bound < 0
-                    or stop_bound - start_base != full_d
-                ):
-                    return None
-                span = concrete_int(env, compute_slice_size(idx, dim_size))
-                if span != full_d:
-                    return None
-                return pos, start_base
-            out_dim += 1
-        elif isinstance(idx, torch.fx.Node):
-            ival = idx.meta.get("val")
-            if isinstance(ival, torch.SymInt):
-                in_dim += 1
-                if is_block_size_index(ival):
-                    if out_dim == logical_axis:
-                        return None
-                    out_dim += 1
-            elif isinstance(ival, int):
-                in_dim += 1
-            elif isinstance(ival, torch.Tensor):
-                in_dim += 1
-                if out_dim <= logical_axis < out_dim + ival.ndim:
-                    return None
-                out_dim += ival.ndim
-            else:
-                return None
-        else:
-            return None
-    return None
+    # Index expressions can consume and produce different numbers of axes.
+    # Only a slice (not a tensor index or an inserted axis) can be split.
+    if any(isinstance(k, torch.fx.Node) and "val" not in k.meta for k in index):
+        return None
+    positions = value_dim_positions(index)
+    if not -len(positions) <= logical_axis < len(positions):
+        return None
+    pos = positions[logical_axis]
+    idx = index[pos]
+    if not isinstance(idx, slice) or idx.step not in (None, 1):
+        return None
+    dim = indexed_dims(tensor.ndim, index)[pos]
+    if dim is None or dim >= tensor.ndim:
+        return None
+    start_base = 0 if idx.start is None else idx.start
+    if not isinstance(start_base, int) or start_base < 0:
+        return None
+    dim_size = tensor.size(dim)
+    stop_bound = concrete_int(env, dim_size) if idx.stop is None else idx.stop
+    if not isinstance(stop_bound, int) or stop_bound - start_base != full_d:
+        return None
+    if concrete_int(env, compute_slice_size(idx, dim_size)) != full_d:
+        return None
+    return pos, start_base
 
 
 _SliceKey = tuple[torch.fx.Node, int]
@@ -518,23 +486,16 @@ def analyze_slice(
     """
     if sliced_axis is None:
         sliced_axis = axis
-    steps: dict[_SliceKey, _SliceStep] = {}
-    visiting: set[_SliceKey] = set()
 
-    def visit(node: torch.fx.Node, dim: int) -> bool:
-        key = (node, dim)
-        if key in steps:
-            return True
-        if key in visiting:
-            return False
+    def plan_step(key: _SliceKey) -> _SliceStep | None:
+        node, dim = key
         if node in already_sliced or (
             pointwise_until is not None and node.target is pointwise_until
         ):
             # A transpose can change the requested axis even for a square tensor.
             if dim != sliced_axis:
-                return False
-            steps[key] = _SliceStep(key, substitute=True)
-            return True
+                return None
+            return _SliceStep(key, substitute=True)
         val = node_tensor_val(node)
         if (
             node.op != "call_function"
@@ -542,13 +503,12 @@ def analyze_slice(
             or val.ndim != 2
             or concrete_int(env, val.size(dim)) != full_d
         ):
-            return False
+            return None
 
-        visiting.add(key)
         inputs: list[tuple[int, _SliceKey]] = []
         load_slice = None
         if pointwise_until is not None and not is_sliceable_elementwise(node):
-            return False
+            return None
         if node.target is memory_ops.load:
             tensor = node_tensor_val(node.args[0])
             index = node.args[1]
@@ -558,12 +518,12 @@ def analyze_slice(
                 or not isinstance(index, (list, tuple))
                 or not is_broadcast_invariant_along(env, mask, dim)
             ):
-                return False
+                return None
             load_slice = map_logical_axis_to_subscript_slice(
                 env, tensor, index, dim, full_d
             )
             if load_slice is None:
-                return False
+                return None
         elif node.target is creation_ops.full:
             shape, fill = node.args[:2]
             if (
@@ -571,12 +531,12 @@ def analyze_slice(
                 or len(shape) != 2
                 or node_tensor_val(fill) is not None
             ):
-                return False
+                return None
         elif node.target is _tracing_ops._new_var or is_transpose_2d(node):
             src = node.args[0]
             src_dim = dim if node.target is _tracing_ops._new_var else 1 - dim
-            if not isinstance(src, torch.fx.Node) or not visit(src, src_dim):
-                return False
+            if not isinstance(src, torch.fx.Node):
+                return None
             inputs.append((0, (src, src_dim)))
         elif is_sliceable_elementwise(node):
             if any(
@@ -586,7 +546,7 @@ def analyze_slice(
                 )
                 for v in node.kwargs.values()
             ):
-                return False
+                return None
             for pos, arg in enumerate(node.args):
                 if not isinstance(arg, torch.fx.Node):
                     continue
@@ -594,16 +554,33 @@ def analyze_slice(
                     env, arg, dim
                 ):
                     continue
-                if not visit(arg, dim):
-                    return False
                 inputs.append((pos, (arg, dim)))
         else:
-            return False
-        visiting.remove(key)
-        steps[key] = _SliceStep(key, tuple(inputs), load_slice)
-        return True
+            return None
+        return _SliceStep(key, tuple(inputs), load_slice)
 
-    return SlicePlan(tuple(steps.values())) if visit(root, axis) else None
+    # Postorder without Python recursion: finish each step only after its
+    # inputs. A shared input can be requested on more than one axis.
+    steps: dict[_SliceKey, _SliceStep] = {}
+    visiting: set[_SliceKey] = set()
+    pending: list[_SliceKey | _SliceStep] = [(root, axis)]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, _SliceStep):
+            visiting.remove(item.key)
+            steps[item.key] = item
+            continue
+        if item in steps:
+            continue
+        if item in visiting:
+            return None
+        step = plan_step(item)
+        if step is None:
+            return None
+        visiting.add(item)
+        pending.append(step)
+        pending.extend(key for _, key in reversed(step.inputs))
+    return SlicePlan(tuple(steps.values()))
 
 
 def can_slice_elementwise_step(
@@ -631,18 +608,30 @@ class StorePlan:
     slice_pos: int
     start_base: int
 
-    def emit(
+    def emit_pieces(
         self,
         env: CompileEnvironment,
+        rdim: BlockSizeInfo,
+        pieces: Iterable[tuple[int, int, Mapping[torch.fx.Node, torch.fx.Node]]],
+    ) -> None:
+        # The destination may overlap inputs of a later piece. Preserve
+        # the original store's read-before-write ordering across all pieces.
+        values = [
+            (start, stop, self.value.emit(env, start, stop, rdim, state, {}))
+            for start, stop, state in pieces
+        ]
+        for start, stop, value in values:
+            self.emit(start, stop, rdim, value)
+
+    def emit(
+        self,
         start: int,
         stop: int,
         rdim: BlockSizeInfo,
-        sliced_map: Mapping[torch.fx.Node, torch.fx.Node],
-        cache: dict[_SliceKey, torch.fx.Node],
+        value: torch.fx.Node,
         *,
         tensor_override: torch.fx.Node | None = None,
     ) -> torch.fx.Node:
-        value = self.value.emit(env, start, stop, rdim, sliced_map, cache)
         index = list(cast("Sequence[object]", self.node.args[1]))
         index[self.slice_pos] = slice(self.start_base + start, self.start_base + stop)
         tensor = tensor_override if tensor_override is not None else self.node.args[0]
@@ -686,7 +675,10 @@ def analyze_store(
         return None
     if concrete_int(env, val.size(axis)) != full_d:
         return None
-    dest = map_logical_axis_to_subscript_slice(env, tval, index, axis, full_d)
+    # Stores broadcast the value against the trailing destination axes.
+    dest = map_logical_axis_to_subscript_slice(
+        env, tval, index, axis - val.ndim, full_d
+    )
     if dest is None:
         return None
     value = analyze_slice(env, source, axis, full_d, already_sliced)

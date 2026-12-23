@@ -529,6 +529,49 @@ def test_split_for_loop_carry_slot() -> None:
 
 
 @skipUnlessBackends(["triton"])
+@skipIfRefEager("tests FX slicing plans")
+def test_deep_pointwise_slice_plan() -> None:
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(_fresh_tensor_kernel, static_shapes=True),
+            (torch.empty(32, 64),),
+        )
+        with bound.env:
+            graph = torch.fx.Graph()
+            root = graph.placeholder("root")
+            value = root
+            val = torch.empty(32, 64)
+            root.meta["val"] = val
+            for _ in range(1200):
+                value = graph.call_function(torch.ops.aten.neg.default, (value,))
+                value.meta["val"] = val
+            plan = analyze_slice(bound.env, value, 1, 64, {root})
+            assert plan is not None and len(plan.steps) == 1201
+
+
+@skipUnlessBackends(["triton"])
+@skipIfRefEager("tests FX slicing plans")
+def test_broadcast_store_slice_axis() -> None:
+    with cpu_render_target():
+        bound = cpu_bind(
+            helion.kernel(_fresh_tensor_kernel, static_shapes=True),
+            (torch.empty(32, 64),),
+        )
+        with bound.env:
+            graph = torch.fx.Graph()
+            dst = graph.placeholder("dst")
+            dst.meta["val"] = torch.empty(2, 64, 64)
+            src = graph.placeholder("src")
+            src.meta["val"] = torch.empty(64, 64)
+            store = graph.call_function(
+                memory_ops.store, (dst, [slice(None)] * 3, src, None)
+            )
+            for axis in (0, 1):
+                plan = analyze_store(bound.env, store, axis, 64, {src})
+                assert plan is not None and plan.slice_pos == axis + 1
+
+
+@skipUnlessBackends(["triton"])
 @skipIfRefEager("tests host freshness and dominance")
 def test_safety_freshness_and_dominance() -> None:
     with cpu_render_target():
@@ -638,7 +681,9 @@ def test_safety_freshness_and_dominance() -> None:
                     col_val = torch.empty(64, 1, dtype=torch.float32)
                 col = g.placeholder("col")
                 col.meta["val"] = col_val
-                bad_bcast = g.call_function(torch.ops.aten.add.Tensor, (sq, col))
+                x = g.call_function(memory_ops.load, (sq, [slice(None), slice(None)]))
+                x.meta["val"] = sq_val
+                bad_bcast = g.call_function(torch.ops.aten.add.Tensor, (x, col))
                 bad_bcast.meta["val"] = sq_val
                 assert (
                     analyze_slice(b_ok.env, bad_bcast, 1, 64, {col}, sliced_axis=0)
@@ -647,8 +692,6 @@ def test_safety_freshness_and_dominance() -> None:
 
                 # Both uses of x share one slice, but x.T needs a second axis.
                 # The broadcast load stays in place and must not be checked as moved.
-                x = g.call_function(memory_ops.load, (sq, [slice(None), slice(None)]))
-                x.meta["val"] = sq_val
                 bias = g.call_function(
                     memory_ops.load, (col, [slice(None), slice(None)])
                 )
